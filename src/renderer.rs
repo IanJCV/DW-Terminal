@@ -118,9 +118,6 @@ impl Renderer {
             desired_maximum_frame_latency: 1,
             color_space: wgpu::SurfaceColorSpace::Auto,
         };
-        surface.configure(&device, &config);
-        crate::log_line("  gpu surface");
-
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("shader"),
             source: wgpu::ShaderSource::Wgsl(if subpixel {
@@ -298,6 +295,15 @@ impl Renderer {
         }
     }
 
+    /// Call on the window thread after the startup swap chain has been detached.
+    pub fn configure_initial_surface(&mut self) {
+        let size = self.window.inner_size();
+        if !self.resize(size.width, size.height) {
+            self.surface.configure(&self.device, &self.config);
+        }
+        crate::log_line("  gpu surface");
+    }
+
     fn make_instance_buf(device: &wgpu::Device, cap: usize) -> wgpu::Buffer {
         device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("instances"),
@@ -368,18 +374,18 @@ impl Renderer {
         });
     }
 
-    pub fn render(&mut self, globals: &Globals) {
+    pub fn render(&mut self, globals: &Globals) -> bool {
         self.queue.write_buffer(&self.globals_buf, 0, bytemuck::bytes_of(globals));
         let frame = match self.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(frame) => frame,
             wgpu::CurrentSurfaceTexture::Suboptimal(_) | wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
                 self.surface.configure(&self.device, &self.config);
                 self.window.request_redraw();
-                return;
+                return false;
             }
             _ => {
                 self.window.request_redraw();
-                return;
+                return false;
             }
         };
         let view = frame.texture.create_view(&wgpu::TextureViewDescriptor::default());
@@ -422,5 +428,6 @@ impl Renderer {
         self.queue.submit(Some(encoder.finish()));
         self.window.pre_present_notify();
         self.queue.present(frame);
+        true
     }
 }

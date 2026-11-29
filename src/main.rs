@@ -16,6 +16,8 @@ mod session;
 mod settings;
 mod sound;
 mod sidebar;
+mod startup_bg_dxbc;
+mod startup_present;
 mod theme;
 mod ui;
 
@@ -374,7 +376,10 @@ struct App {
 struct State {
     proxy: EventLoopProxy<UserEvent>,
     window: Arc<Window>,
-    renderer: Renderer,
+    /// None until the DX12 renderer has booted; `startup` draws the backdrop meanwhile.
+    renderer: Option<Renderer>,
+    gpu: Option<std::thread::JoinHandle<Renderer>>,
+    startup: Option<startup_present::StartupPresent>,
     glyphs: GlyphCache,
     tabs: Vec<Tab>,
     active: usize,
@@ -432,6 +437,8 @@ struct State {
     font_pt: f32,
     default_pt: f32,
     shown: bool,
+    /// DWM hides the window until its first frame is presented (no white client area).
+    cloaked: bool,
 }
 
 impl State {
@@ -439,8 +446,48 @@ impl State {
         self.window.scale_factor() as f32
     }
 
+    fn uncloak(&mut self) {
+        if std::mem::take(&mut self.cloaked) {
+            let _ = startup_present::set_cloaked(&self.window, false);
+            log_line("uncloaked");
+        }
+    }
+
+    fn surface_size(&self) -> (f32, f32) {
+        if let Some(renderer) = &self.renderer {
+            return renderer.size();
+        }
+        if let Some(startup) = &self.startup {
+            return startup.size();
+        }
+        let size = self.window.inner_size();
+        (size.width as f32, size.height as f32)
+    }
+
+    fn backdrop_globals(&self, theme: &Theme, time: f32, accent: [f32; 4]) -> Globals {
+        let (w, h) = self.surface_size();
+        Globals {
+            screen: [w, h],
+            // A frozen clock stops the backdrop; the sidebar keeps the real time.
+            time: if self.animate_bg { time } else { 0.0 },
+            focus: if self.focused { 1.0 } else { 0.0 },
+            cursor: if self.cursor_visible {
+                self.cursor_smooth
+            } else {
+                [-1000.0, -1000.0, 0.0, 0.0]
+            },
+            bg: to_linear4(theme.colors[BACKGROUND], 1.0),
+            accent,
+            accent2: to_linear4(theme.accent2, 1.0),
+            ui_time: time,
+            _pad: [0.0; 3],
+            text_ratios: self.glyphs.text_params().0,
+            text_contrast: [self.glyphs.text_params().1, 0.0, 0.0, 0.0],
+        }
+    }
+
     fn layout(&self) -> sidebar::Layout {
-        let h = self.renderer.size().1;
+        let h = self.surface_size().1;
         let rows = build_rows(&self.tabs, self.active, self.rename.as_ref(), self.rename_selected);
         sidebar::Layout::new(
             self.sidebar_visible,
@@ -477,7 +524,7 @@ impl State {
     }
 
     fn menu_layout(&self, m: &menu::Menu) -> menu::Layout {
-        let (w, h) = self.renderer.size();
+        let (w, h) = self.surface_size();
         menu::Layout::new(m.anchor, (w, h), self.scale(), &self.glyphs)
     }
 
@@ -567,7 +614,7 @@ impl State {
     }
 
     fn settings_layout(&self, themes: usize) -> settings::Layout {
-        let (w, h) = self.renderer.size();
+        let (w, h) = self.surface_size();
         settings::Layout::new(w, h, self.scale(), self.glyphs.cell_h, themes)
     }
 
@@ -621,7 +668,7 @@ impl State {
     /// The grid hangs from the bottom of the window: the part of a row left over goes under the title strip.
     fn origin(&self) -> (f32, f32) {
         let p = (PADDING * self.scale()).round();
-        let (_, h) = self.renderer.size();
+        let (_, h) = self.surface_size();
         let top = (chrome::TITLE_H * self.scale()).round();
         let bottom = (BOTTOM_PAD * self.scale()).round();
         let left_over = (h - top - bottom - self.rows as f32 * self.glyphs.cell_h).max(0.0).floor();
@@ -629,7 +676,7 @@ impl State {
     }
 
     fn chrome(&self) -> chrome::Chrome {
-        let (w, h) = self.renderer.size();
+        let (w, h) = self.surface_size();
         chrome::Chrome::new(w, h, self.scale(), self.sidebar_px())
     }
 
@@ -638,7 +685,7 @@ impl State {
     }
 
     fn grid_size(&self) -> (usize, usize) {
-        let (w, h) = self.renderer.size();
+        let (w, h) = self.surface_size();
         let (ox, _) = self.origin();
         let pad = (PADDING * self.scale()).round();
         let top = (chrome::TITLE_H * self.scale()).round();
@@ -1090,7 +1137,7 @@ impl State {
             }
             // A soft panel from the prompt down to the bottom edge of the window.
                         let y0 = oy + top as f32 * ch + if header { 0.0 } else { (ch * 0.5).round() } + (ch * 0.5).round();
-            let (_, win_h) = self.renderer.size();
+            let (_, win_h) = self.surface_size();
             // The soft rounded panel from the prompt to the bottom edge of the window.
             let radius = (10.0 * s).round();
             let card = [ox - (10.0 * s).round(), y0, (self.cols as f32 + RESERVE_COLS) * cw + (20.0 * s).round(), win_h - y0 + radius];
@@ -1432,14 +1479,57 @@ enum LaunchCmd {
 }
 
 impl App {
+    /// Swaps the D3D11 backdrop for the DX12 renderer once its thread is done.
+    fn gpu_ready(&mut self) {
+        let Some(st) = self.state.as_mut() else {
+            return;
+        };
+        let Some(gpu) = st.gpu.take() else {
+            return;
+        };
+        // The thread sent GpuReady right before returning the renderer.
+        let mut renderer = gpu.join().expect("gpu thread");
+        log_line("gpu");
+        st.glyphs.set_cleartype(renderer.subpixel && self.config.cleartype);
+        let before = st.surface_size();
+        // Only one flip-model swap chain per HWND: D3D11 lets go before DX12 configures.
+        if let Some(startup) = st.startup.take() {
+            startup.retire();
+        }
+        renderer.configure_initial_surface();
+        st.renderer = Some(renderer);
+        if st.surface_size() != before {
+            st.relayout();
+        }
+        st.dirty = true;
+        self.redraw();
+    }
+
     fn redraw(&mut self) {
         let Some(st) = self.state.as_mut() else {
             return;
         };
+        if st.renderer.is_none() {
+            // DX12 is still booting: only the backdrop, through D3D11.
+            st.update_accent();
+            st.last_frame = Instant::now();
+            let time = self.start.elapsed().as_secs_f32();
+            let globals = st.backdrop_globals(&self.themes[self.theme], time, st.accent_now());
+            if let Some(startup) = st.startup.as_mut() {
+                match startup.draw(&st.window, &globals) {
+                    Ok(()) => st.uncloak(),
+                    Err(err) => {
+                        log_line(&format!("d3d11 startup dropped ({err})"));
+                        st.startup = None;
+                    }
+                }
+            }
+            return;
+        }
         let inner = st.window.inner_size();
-        let (sw, sh) = st.renderer.size();
+        let (sw, sh) = st.surface_size();
         if inner.width > 0 && inner.height > 0 && (inner.width as f32 != sw || inner.height as f32 != sh) {
-            if st.renderer.resize(inner.width, inner.height) {
+            if st.renderer.as_mut().is_some_and(|r| r.resize(inner.width, inner.height)) {
                 log_line(&format!("surface {sw}x{sh} != window {}x{}", inner.width, inner.height));
                 st.relayout();
             }
@@ -1464,7 +1554,7 @@ impl App {
             }
         }
 
-        let (w, h) = st.renderer.size();
+        let (w, h) = st.surface_size();
         let time = self.start.elapsed().as_secs_f32();
         st.frame_instances.clear();
         let rows = build_rows(&st.tabs, st.active, st.rename.as_ref(), st.rename_selected);
@@ -1506,7 +1596,7 @@ impl App {
             &draw_state,
         );
         drop(rows);
-        st.renderer.set_clip(Some((list_start as u32, list_end as u32, layout.list_clip())));
+        let clip = Some((list_start as u32, list_end as u32, layout.list_clip()));
         if st.scroll_frac == 0.0 {
             st.frame_instances.extend_from_slice(&st.term_instances);
         } else {
@@ -1586,31 +1676,17 @@ impl App {
                 accent,
             );
         }
-        st.renderer.upload_glyphs(&mut st.glyphs.uploads);
-        st.renderer.set_instances(&st.frame_instances);
-
-        let globals = Globals {
-            screen: [w, h],
-            // A frozen clock stops the backdrop; the sidebar keeps the real time.
-            time: if st.animate_bg { time } else { 0.0 },
-            focus: if st.focused { 1.0 } else { 0.0 },
-            cursor: if st.cursor_visible {
-                st.cursor_smooth
-            } else {
-                [-1000.0, -1000.0, 0.0, 0.0]
-            },
-            bg: to_linear4(self.themes[self.theme].colors[BACKGROUND], 1.0),
-            accent: accent,
-            accent2: to_linear4(self.themes[self.theme].accent2, 1.0),
-            ui_time: time,
-            _pad: [0.0; 3],
-            text_ratios: st.glyphs.text_params().0,
-            text_contrast: [st.glyphs.text_params().1, 0.0, 0.0, 0.0],
-        };
-        st.renderer.render(&globals);
-        if !st.shown {
-            st.shown = true;
-            log_line("first frame");
+        let globals = st.backdrop_globals(&self.themes[self.theme], time, accent);
+        let renderer = st.renderer.as_mut().expect("renderer checked above");
+        renderer.set_clip(clip);
+        renderer.upload_glyphs(&mut st.glyphs.uploads);
+        renderer.set_instances(&st.frame_instances);
+        if renderer.render(&globals) {
+            st.uncloak();
+            if !st.shown {
+                st.shown = true;
+                log_line("first frame");
+            }
         }
         if moving {
             st.window.request_redraw();
@@ -1633,8 +1709,12 @@ impl ApplicationHandler<UserEvent> for App {
             .with_undecorated_shadow(false)
             .with_window_icon(app_icon())
             .with_taskbar_icon(app_icon())
-            .with_visible(true);
+            // Shown below, once cloaked.
+            .with_visible(false);
         let window = Arc::new(event_loop.create_window(attrs).expect("create window"));
+        // Shown but cloaked until the first present: the white client area never reaches the screen.
+        let cloaked = startup_present::set_cloaked(&window, true).is_ok();
+        window.set_visible(true);
         log_line("window");
 
         // GPU init is the longest step: run it in parallel with fonts and the child process.
@@ -1642,8 +1722,28 @@ impl ApplicationHandler<UserEvent> for App {
         let gpu = std::thread::spawn({
             let window = window.clone();
             let size = window.inner_size();
-            move || Renderer::new(instance, surface, window, size)
+            let proxy = self.event_proxy.clone();
+            move || {
+                // Sent on return or unwind, so a panic still reaches gpu_ready's join.
+                struct Notify(EventLoopProxy<UserEvent>);
+                impl Drop for Notify {
+                    fn drop(&mut self) {
+                        let _ = self.0.send_event(UserEvent::GpuReady);
+                    }
+                }
+                let _notify = Notify(proxy);
+                Renderer::new(instance, surface, window, size)
+            }
         });
+
+        // Shows the backdrop until DX12 is ready; the first frame is drawn by redraw() below.
+        let startup = match startup_present::StartupPresent::new(&window) {
+            Ok(presenter) => Some(presenter),
+            Err(err) => {
+                log_line(&format!("d3d11 startup skipped ({err})"));
+                None
+            }
+        };
 
         let scale = window.scale_factor() as f32;
         let glyphs = GlyphCache::new(font_px(self.config.font_size, scale), self.config.font.as_deref());
@@ -1698,13 +1798,9 @@ impl ApplicationHandler<UserEvent> for App {
             tabs.push(t);
         }
         let active = saved_active.min(tabs.len() - 1);
-        // Start the child before waiting on the GPU: it boots in parallel.
+        // The child boots in parallel with the GPU.
         start_session(&self.event_proxy, &mut tabs[active], cols, rows, glyphs.cell_w, glyphs.cell_h);
         log_line("pty");
-        let renderer = gpu.join().expect("gpu thread");
-        let mut glyphs = glyphs;
-        glyphs.set_cleartype(renderer.subpixel && self.config.cleartype);
-        log_line("gpu");
         if tabs[active].session.is_none() {
             event_loop.exit();
             return;
@@ -1714,7 +1810,9 @@ impl ApplicationHandler<UserEvent> for App {
         self.state = Some(State {
             proxy: self.event_proxy.clone(),
             window,
-            renderer,
+            renderer: None,
+            gpu: Some(gpu),
+            startup,
             glyphs,
             tabs,
             active,
@@ -1767,15 +1865,20 @@ impl ApplicationHandler<UserEvent> for App {
             font_pt: self.config.font_size,
             default_pt: self.config.font_size,
             shown: false,
+            cloaked,
         });
         self.redraw();
+        log_line("resumed");
     }
 
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UserEvent) {
+        let (id, event) = match event {
+            UserEvent::Term(id, event) => (id, event),
+            UserEvent::GpuReady => return self.gpu_ready(),
+        };
         let Some(st) = self.state.as_mut() else {
             return;
         };
-        let UserEvent::Term(id, event) = event;
         let Some(index) = st.tabs.iter().position(|t| t.id == id) else {
             return;
         };
@@ -1856,7 +1959,18 @@ impl ApplicationHandler<UserEvent> for App {
                 // Resized events can arrive late during a drag: the window's current size is the truth.
                 let size = st.window.inner_size();
                 log_line(&format!("resized {}x{} (event {}x{})", size.width, size.height, event_size.width, event_size.height));
-                if st.renderer.resize(size.width, size.height) || st.renderer.resize(event_size.width, event_size.height) {
+                if let Some(renderer) = st.renderer.as_mut() {
+                    if renderer.resize(size.width, size.height) || renderer.resize(event_size.width, event_size.height) {
+                        st.relayout();
+                        self.redraw();
+                    }
+                } else {
+                    if let Some(startup) = st.startup.as_mut()
+                        && let Err(err) = startup.resize(size.width, size.height)
+                    {
+                        log_line(&format!("d3d11 startup dropped ({err})"));
+                        st.startup = None;
+                    }
                     st.relayout();
                     self.redraw();
                 }
@@ -2072,7 +2186,7 @@ impl ApplicationHandler<UserEvent> for App {
                     return;
                 }
                 if let Some(m) = &st.launcher {
-                    let (w, h) = st.renderer.size();
+                    let (w, h) = st.surface_size();
                     let l = launcher::Layout::new(m, (w, h), st.scale(), &st.glyphs);
                     let hover = match l.hit(m, position.x as f32, position.y as f32, st.glyphs.cell_h) {
                         launcher::LauncherHit::Action(a) => Some(a),
@@ -2186,7 +2300,7 @@ impl ApplicationHandler<UserEvent> for App {
                     if !pressed {
                         return;
                     }
-                    let (w, h) = st.renderer.size();
+                    let (w, h) = st.surface_size();
                     let l = launcher::Layout::new(m, (w, h), st.scale(), &st.glyphs);
                     let cmd = match l.hit(m, st.mouse_px.x as f32, st.mouse_px.y as f32, st.glyphs.cell_h) {
                         launcher::LauncherHit::Action(launcher::Action::Preset(p)) => LaunchCmd::Preset(p),
@@ -2363,7 +2477,7 @@ impl ApplicationHandler<UserEvent> for App {
                         settings::Hit::ClearType => {
                             self.config.cleartype = !self.config.cleartype;
                             config::save("cleartype", if self.config.cleartype { "true" } else { "false" });
-                            let on = st.renderer.subpixel && self.config.cleartype;
+                            let on = st.renderer.as_ref().is_some_and(|r| r.subpixel) && self.config.cleartype;
                             st.glyphs.set_cleartype(on);
                             st.mark_dirty();
                         }
